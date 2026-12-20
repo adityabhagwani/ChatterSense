@@ -98,7 +98,7 @@ def main(rpm=3000, flutes=4):
     a2.set_xlabel("Hz   (gray = masked bands at %d RPM, %d flutes; white = probed)" % (rpm, flutes),
                   color=ink2, fontsize=9)
     fig.tight_layout()
-    out = Path(__file__).resolve().parent.parent / "data" / "runout_model.png"
+    out = Path(__file__).resolve().parent.parent / "docs" / "runout_model.png"
     fig.savefig(out, dpi=150)
 
     print(f"runout orders masked: 1..{runout_orders()}")
