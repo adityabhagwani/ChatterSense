@@ -16,7 +16,7 @@ from scipy.io import wavfile
 from detector import RUNOUT_R
 
 FS = 10240      # 10 Hz/bin at N=1024
-DUR = 6.0
+DUR = 12.0
 SEED = 7
 
 

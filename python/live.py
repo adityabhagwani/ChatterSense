@@ -1,6 +1,8 @@
 """Live ChatterSense: ESP32 spectrum frames -> same detector as offline -> operator -> record.
 
   python live.py --session ../session.example.json --rpm 3000            # ESP32 on USB
+  python live.py --mic --session ../session.example.json --rpm 3000   # Mac mic, no board
+      (first run learns the quiet room for 3 s; B re-learns; --calibrate forces it)
   python live.py --replay ../data/wav/clean.wav ../data/wav/chatter.wav ../data/wav/chatter_fixed.wav
                                                                          # no board: fake firmware
 
@@ -84,6 +86,64 @@ class SerialSource:
         pass
 
 
+class MicSource:
+    """The Mac's built-in mic standing in for the ESP32: same frames, same protocol.
+
+    Mic audio (e.g. 48 kHz) -> stateful anti-alias FIR + decimate by q (48k/5 = 9600 Hz,
+    ~9.4 Hz/bin, ~0.107 s per frame) -> 1024-sample frames -> encode_frame (the firmware's
+    Python twin). Filter state carries across blocks, so block edges add no clicks."""
+
+    SCALE = 8192  # float [-1, 1] -> "ADC counts", keeps the 0..127.5 dB spec bytes in range
+
+    def __init__(self, device=None, rate=None, start=True):
+        from scipy.signal import firwin
+        self.rate = float(rate or self._default_rate(device))
+        self.dec = max(1, round(self.rate / 10240))
+        self.fs = self.rate / self.dec
+        self.taps = firwin(97, 0.9 / self.dec) if self.dec > 1 else np.array([1.0])
+        self.zi = np.zeros(len(self.taps) - 1)
+        self.phase = 0
+        self.buf = np.zeros(0)
+        self.seq = 0
+        self.q = queue.Queue()
+        self.device = device
+        self.name = "mac mic"
+        if start:
+            self._start()
+
+    @staticmethod
+    def _default_rate(device):
+        import sounddevice as sd
+        return sd.query_devices(device, "input")["default_samplerate"]
+
+    def feed(self, block: np.ndarray):
+        from scipy.signal import lfilter
+        y, self.zi = lfilter(self.taps, 1.0, np.asarray(block, dtype=float), zi=self.zi)
+        dec = y[self.phase::self.dec]
+        self.phase = (self.phase - len(y)) % self.dec
+        self.buf = np.concatenate([self.buf, dec])
+        while len(self.buf) >= N:
+            frame, self.buf = self.buf[:N], self.buf[N:]
+            self.q.put(encode_frame(frame * self.SCALE, self.fs, self.seq))
+            self.seq += 1
+
+    def _start(self):
+        import sounddevice as sd
+
+        def cb(indata, frames, t, status):
+            self.feed(indata[:, 0].copy())
+
+        self.stream = sd.InputStream(device=self.device, channels=1, samplerate=self.rate,
+                                     blocksize=int(self.rate // 20), callback=cb)
+        self.stream.start()
+
+    def send(self, cmd):
+        pass
+
+    def next_file(self):
+        pass
+
+
 class ReplaySource:
     """Fake firmware: plays WAVs as 10 frames/s of JSON lines. Each file plays once in
     order; the last one loops. next_file() jumps ahead (used when the operator
@@ -137,11 +197,12 @@ class ReplaySource:
 
 # ---------------------------------------------------------------- the loop (no UI)
 class LiveSession:
-    """State machine: WATCH -> ASK -> (MODIFY) -> (REASON) -> APPLY -> VERIFY -> WATCH."""
+    """State machine: (CALIBRATE) -> WATCH -> ASK -> (MODIFY) -> (REASON) -> APPLY -> VERIFY -> WATCH."""
 
-    SETTLE_S, VERIFY_S = 1.0, 5.0
+    SETTLE_S, VERIFY_S, CALIB_S = 1.0, 5.0, 3.0
 
-    def __init__(self, rpm, flutes, ctx, records_path=rec.DEFAULT_PATH, cfg=None, on_change_speed=None):
+    def __init__(self, rpm, flutes, ctx, records_path=rec.DEFAULT_PATH, cfg=None, on_change_speed=None,
+                 baseline=None, baseline_path=None):
         self.rpm, self.flutes, self.ctx = float(rpm), int(flutes), dict(ctx)
         self.cfg = cfg or d.DetectorConfig()
         self.tracker = d.ChatterTracker(self.cfg)
@@ -155,12 +216,38 @@ class LiveSession:
         self.status = "CLEAN"
         self.message = ""
         self.last_record = None
+        self.baseline = baseline           # quiet-room spectrum (None = flat)
+        self.baseline_path = baseline_path
+        self.calib = []
+
+    # --- quiet-room baseline
+    def start_calibration(self):
+        self.state, self.status, self.calib = "CALIBRATE", "LEARNING", []
+        self.tracker.reset()
+        self.message = f"Learning the room: stay quiet ({self.CALIB_S:.0f} s)"
+
+    def _calibrate(self, fs, mags):
+        self.calib.append(np.asarray(mags, dtype=float))
+        need = max(5, round(self.CALIB_S * fs / N))
+        done = len(self.calib)
+        self.message = f"Learning the room: stay quiet  [{'#' * (20 * done // need):<20}]"
+        if done >= need:
+            self.baseline = d.make_baseline(self.calib)
+            if self.baseline_path:
+                save_baseline(self.baseline_path, self.baseline, fs)
+            self.state, self.status, self.calib = "WATCH", "CLEAN", []
+            self.message = "Room learned. Watching."
 
     # --- frames
     def on_frame(self, fs, freqs, mags):
-        fr = d.analyze_spectrum(freqs, mags, self.rpm, self.flutes, self.cfg)
+        self.fps = fs / N
+        if self.baseline is not None and len(self.baseline) != len(mags):
+            self.baseline = None
+        fr = d.analyze_spectrum(freqs, mags, self.rpm, self.flutes, self.cfg, self.baseline)
         self.last = fr
-        if self.state == "WATCH":
+        if self.state == "CALIBRATE":
+            self._calibrate(fs, mags)
+        elif self.state == "WATCH":
             if self.tracker.update(fr):
                 self._start_event(self.tracker.best)
             else:
@@ -182,17 +269,23 @@ class LiveSession:
         hz = best.cand_hz
         sugg, cands = d.suggest_rpm(hz, self.flutes, self.rpm)
         feed = self.ctx.get("feed_ipm")
-        self.event = dict(rpm=self.rpm, chatter_hz=hz, peak_ratio=best.peak_ratio, suggested_rpm=sugg,
+        self.event = dict(rpm=self.rpm, feed_ipm=feed, chatter_hz=hz, peak_ratio=best.peak_ratio, suggested_rpm=sugg,
                           rpm_candidates=cands, suggested_feed_ipm=d.matching_feed(feed, self.rpm, sugg))
         self.state, self.status = "ASK", "CHATTER"
+        head = f"CHATTER at {hz:.0f} Hz ({best.peak_ratio:.0f}x floor)\n"
+        if sugg is None:
+            lo, hi = d.rpm_limits(self.rpm)
+            self.message = (head + f"No stable speed within +-15% ({lo:.0f}-{hi:.0f} RPM): "
+                            "reduce depth of cut or stickout\n[r]eject (say what you did)  [m]odify")
+            return
         f = f", feed {self.event['suggested_feed_ipm']} IPM" if self.event["suggested_feed_ipm"] else ""
         alts = ", ".join(map(str, cands[1:])) or "none"
-        self.message = (f"CHATTER at {hz:.0f} Hz ({best.peak_ratio:.0f}x floor)\n"
-                        f"Try {sugg} RPM{f}   (alt: {alts})\n[a]ccept  [r]eject  [m]odify")
+        self.message = head + f"Try {sugg} RPM{f}   (alt: {alts})\n[a]ccept  [r]eject  [m]odify"
 
     def _finish(self, result):
         e = self.event
-        r = rec.make_record(ctx=self.ctx, rpm=e["rpm"], flutes=self.flutes, chatter=True,
+        ctx = {**self.ctx, "feed_ipm": e["feed_ipm"]}       # feed at the time of the event
+        r = rec.make_record(ctx=ctx, rpm=e["rpm"], flutes=self.flutes, chatter=True,
                             chatter_hz=e["chatter_hz"], peak_ratio=e["peak_ratio"],
                             suggested_rpm=e["suggested_rpm"], rpm_candidates=e["rpm_candidates"],
                             suggested_feed_ipm=e["suggested_feed_ipm"], operator_action=e["action"],
@@ -222,9 +315,11 @@ class LiveSession:
                 self.typing, self.buf = key, ""
             elif key in ("N", "n"):
                 self.on_change_speed()
+            elif key in ("B", "b"):
+                self.start_calibration()
         elif self.state == "ASK":
             e = self.event
-            if key == "a":
+            if key == "a" and e["suggested_rpm"] is not None:
                 self._apply("accepted", e["suggested_rpm"] or self.rpm)
             elif key == "r":
                 e["action"], e["applied_rpm"] = "rejected", self.rpm
@@ -283,7 +378,23 @@ class LiveSession:
 
     @property
     def led(self):
-        return {"CLEAN": "L0", "FLAGGED": "L1", "CHECKING": "L1"}.get(self.status, "L2")
+        return {"CLEAN": "L0", "FLAGGED": "L1", "CHECKING": "L1", "LEARNING": "L1"}.get(self.status, "L2")
+
+
+def save_baseline(path, mags, fs):
+    from pathlib import Path
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    np.savez(path, mags=np.asarray(mags), fs=fs)
+
+
+def load_baseline(path, fs=None):
+    from pathlib import Path
+    if not path or not Path(path).exists():
+        return None
+    z = np.load(path)
+    if fs is not None and abs(float(z["fs"]) - fs) > 1:
+        return None
+    return z["mags"]
 
 
 # ---------------------------------------------------------------- UI
@@ -300,16 +411,16 @@ def run_ui(sess: LiveSession, src):
     fig.subplots_adjust(top=0.78, bottom=0.2)
     (line,) = ax.plot([], [], color="#666666", lw=1)
     (dot,) = ax.plot([], [], "o", ms=10, color="#ec4647")
-    thr = ax.axhline(0, color="#999999", ls="--", lw=1)
+    (thr,) = ax.plot([], [], color="#999999", ls="--", lw=1)
     ax.set_ylim(0, 130)
-    ax.set_xlabel("Hz   (gray = expected tones: masked;  dashed = 8x noise floor)", color="#666666")
+    ax.set_xlabel("Hz   (gray = expected tones: masked;  dashed = chatter line, 8x the quiet-room level)", color="#666666")
     ax.set_ylabel("dB", color="#666666")
     for s in ("top", "right"):
         ax.spines[s].set_visible(False)
     status = fig.text(0.02, 0.86, "", fontsize=34, weight="bold")
     info = fig.text(0.98, 0.95, "", fontsize=10, ha="right", va="top", color="#444444", family="monospace")
     msg = fig.text(0.02, 0.03, "", fontsize=12, va="bottom", family="monospace")
-    colors = {"CLEAN": "#0aac23", "FLAGGED": "#f2a600", "CHATTER": "#dc3c3d", "CHECKING": "#257de0"}
+    colors = {"LEARNING": "#666666", "CLEAN": "#0aac23", "FLAGGED": "#f2a600", "CHATTER": "#dc3c3d", "CHECKING": "#257de0"}
     shade = {"coll": None, "key": None}
     last_led = {"cmd": None, "t": 0}
 
@@ -344,7 +455,7 @@ def run_ui(sess: LiveSession, src):
                 shade["coll"] = ax.fill_between(freqs, 0, 130, where=fr.mask, step="mid",
                                                 color="#e4e4e4", lw=0, zorder=0)
                 shade["key"] = key
-            thr.set_ydata([20 * np.log10(fr.floor * sess.cfg.thresh + 1e-9)] * 2)
+            thr.set_data(freqs, 20 * np.log10(fr.ref * sess.cfg.thresh + 1e-9))
             if fr.cand_hz is not None and fr.flagged:
                 dot.set_data([fr.cand_hz], [db[fr.cand_bin]])
             else:
@@ -355,9 +466,10 @@ def run_ui(sess: LiveSession, src):
         info.set_text(f"{sess.rpm:.0f} RPM  {sess.flutes} FL  feed {c.get('feed_ipm', '-')} IPM\n"
                       f"{c.get('material', '')}  {c.get('tool', '')}  stickout {c.get('stickout_in', '-')} in\n"
                       f"source {c.get('source', '')}"
-                      + (f"   replay: {src.name}" if isinstance(src, ReplaySource) else ""))
+                      + (f"   replay: {src.name}" if isinstance(src, ReplaySource) else "")
+                      + ("   input: Mac mic" if isinstance(src, MicSource) else ""))
         typed = f"\n> {sess.buf}_" if sess.typing else ""
-        hint = "keys: R rpm  F flutes  D feed  N next file  Q quit" if sess.state == "WATCH" and not sess.message else ""
+        hint = "keys: R rpm  F flutes  D feed  B re-learn room  N next file  Q quit" if sess.state == "WATCH" and not sess.message else ""
         msg.set_text((sess.message or hint) + typed)
         now = time.time()
         if sess.led != last_led["cmd"] or now - last_led["t"] > 1.0:
@@ -379,6 +491,8 @@ def main(argv=None):
     p.add_argument("--port")
     p.add_argument("--baud", type=int, default=921600)
     p.add_argument("--replay", nargs="+", help="WAV files to feed through a fake firmware")
+    p.add_argument("--mic", action="store_true", help="use the Mac's microphone instead of the ESP32")
+    p.add_argument("--device", help="input device name/index for --mic (python -m sounddevice lists them)")
     p.add_argument("--rpm", type=float, default=3000)
     p.add_argument("--flutes", type=int)
     p.add_argument("--feed", type=float)
@@ -386,6 +500,8 @@ def main(argv=None):
     p.add_argument("--source")
     p.add_argument("--thresh", type=float, default=d.THRESH)
     p.add_argument("--records", default=str(rec.DEFAULT_PATH))
+    p.add_argument("--baseline", help="quiet-room baseline file (default: data/baseline_<input>.npz)")
+    p.add_argument("--calibrate", action="store_true", help="re-learn the quiet room at start")
     a = p.parse_args(argv)
 
     ctx = rec.load_context(a.session)
@@ -395,14 +511,29 @@ def main(argv=None):
     if a.replay:
         src = ReplaySource(a.replay)
         ctx.setdefault("source", "synthetic")
+    elif a.mic:
+        dev = int(a.device) if a.device and a.device.isdigit() else a.device
+        src = MicSource(dev)
+        ctx.setdefault("source", "laptop_mic")
+        print(f"listening on mic at {src.rate:.0f} Hz -> fs {src.fs:.0f} Hz ({src.fs / N:.1f} Hz/bin)")
     else:
         port = a.port or find_port()
         if not port:
             sys.exit("no ESP32 serial port found; pass --port or use --replay")
         print(f"reading {port}")
         src = SerialSource(port, a.baud)
+    from pathlib import Path
+    data = Path(__file__).resolve().parent.parent / "data"
+    kind = "replay" if a.replay else "mic" if a.mic else "esp32"
+    bpath = a.baseline or (None if a.replay else str(data / f"baseline_{kind}.npz"))
+    base = None if a.calibrate else load_baseline(bpath, getattr(src, "fs", None))
     sess = LiveSession(a.rpm, int(ctx.get("flutes") or 4), ctx, a.records,
-                       d.DetectorConfig(thresh=a.thresh), on_change_speed=src.next_file)
+                       d.DetectorConfig(thresh=a.thresh), on_change_speed=src.next_file,
+                       baseline=base, baseline_path=bpath)
+    if base is None and not a.replay:
+        sess.start_calibration()             # real mic: learn the quiet room first
+    elif base is not None:
+        print(f"using quiet-room baseline {bpath} (press B to re-learn)")
     run_ui(sess, src)
 
 

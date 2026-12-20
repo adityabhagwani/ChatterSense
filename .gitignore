@@ -3,3 +3,4 @@ __pycache__/
 *.pyc
 firmware/**/build/
 .DS_Store
+data/baseline_*.npz

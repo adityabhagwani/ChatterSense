@@ -4,7 +4,7 @@
 
 Chatter is a self-sustaining vibration between the tool and the part. It ruins surface finish and chips tools, and today it's handled by ear: an experienced machinist hears it, nudges the RPM, and moves on. That decision then disappears. ChatterSense listens with a microphone on an ESP32-S3 and spots the tone that doesn't belong. It suggests a stable spindle speed (with a matching feed), and records what the operator did and whether it worked. Each event becomes one line of structured machinist-decision data: *situation → suggestion → human action → outcome*. That's the raw material a "tribal knowledge" layer between CAD and CAM learns from.
 
-![live view during chatter](docs/live_chatter.png)
+![live view during chatter, Mac mic hearing the laptop speaker](docs/mac_live_chatter.png)
 
 ## How it works
 
@@ -25,7 +25,7 @@ flowchart LR
 
 Each gets ±2 bins (±20 Hz) of masking.
 
-**2. Look at what's left.** Noise floor = median of the unmasked bins. The candidate is the largest unmasked local peak. A frame is *flagged* if the candidate is more than **8×** the floor. The MAX9814 has automatic gain control, so only ratios mean anything.
+**2. Look at what's left.** First, each bin is divided by a **quiet-room baseline** (3 s recorded at start, per-bin median). That turns the spectrum into "how much louder than the quiet room at this pitch", which cancels the room's slope and steady hums like a fan. Noise floor = median of the unmasked bins of that ratio spectrum. The candidate is the largest unmasked local peak. A frame is *flagged* if the candidate is more than **8×** the floor. The MAX9814 has automatic gain control, so only ratios mean anything.
 
 **3. Debounce.** *Chatter* = flagged at the same frequency (±1 bin) for **3 frames in a row** (0.3 s). That rejects clanks and chip hits.
 
@@ -62,13 +62,29 @@ On reject or modify the operator is asked for an optional one-line reason. That 
 4 events; 50% suggestions accepted; 67% resolved  (accepted 2, modified 1, rejected 1)
 ```
 
+## Demo on a Mac (no board)
+
+The Mac's mic stands in for the $15 sensor. Audio is decimated 48 kHz → 9600 Hz and turned into the same frames the firmware sends, so it's the same detector, screen and records.
+
+```bash
+pip install -r requirements.txt
+cd python && python gen_signals.py
+python live.py --mic --session ../session.example.json --rpm 3000
+```
+1. **Stay quiet for 3 s** while it learns the room (saved to `data/baseline_mic.npz`; `B` re-learns, `--calibrate` forces it).
+2. From a second terminal: `afplay ../data/wav/clean.wav` → **CLEAN** (loud tooth-pass tones, but they're expected).
+3. `afplay ../data/wav/chatter.wav` → **CHATTER at 1850 Hz → Try 3083 RPM, feed 37.0 IPM** → press `a`.
+4. Press `Enter` ("speed changed"), then `afplay ../data/wav/chatter_fixed.wav` → 5 s listen → **CLEAN**, record logged and summary shown.
+
+You can also use an online tone generator: 200 Hz stays CLEAN (expected tooth-pass tone), 1850 Hz flags CHATTER.
+
 ## Run it
 
 ```bash
 pip install -r requirements.txt
 cd python
 python gen_signals.py                      # data/wav/{clean,chatter,chatter_fixed}.wav
-python -m pytest -q tests                  # 14 tests
+python -m pytest -q tests                  # 20 tests
 ```
 
 **Phase 1, offline data loop:**
@@ -97,9 +113,11 @@ Firmware: hardware-clocked continuous ADC with DMA, so the sample rate is exact 
 ## Known limitations
 - **First-order rule.** Whether a cut is stable also depends on depth of cut, which is what stability-lobe diagrams map. The k-rule picks promising speeds; it doesn't guarantee stability.
 - **Chatter frequency shifts after a speed change**, so iterate. That's why every suggestion is followed by a 5 s re-listen and an outcome in the record.
-- **MAX9814 AGC:** ratios only, no absolute levels.
+- **MAX9814 AGC:** ratios only, no absolute levels. The baseline comparison is gain-proof: if the gain moves, the whole ratio spectrum moves and cancels against its own median.
+- **Baseline = quiet room only.** A running machine adds its own motor and coolant noise. The shop version should calibrate during an **air cut** (spindle on, not cutting). New steady sounds after calibration (e.g. a heater turning on) look suspicious until you re-learn (`B`).
+- **Without a baseline**, real rooms false-alarm: a measured Mac-mic room had ~35 dB more noise at 250 Hz than at 4 kHz plus a fan hum at 261 Hz, which read as "chatter at 65×". Synthetic white noise hides this.
 - **Runout model is assumed** (0.6×/order, 10% energy cutoff). A loud runout tone well above the floor could false-flag its 4th+ harmonic.
-- **Only tested on stand-ins so far:** synthetic WAVs and a laptop speaker. No real mill yet.
+- **Only tested on stand-ins so far:** synthetic WAVs through a laptop speaker into the Mac mic. The ESP32 firmware compiles but hasn't run on hardware yet. No real mill yet.
 
 ## Next steps
 1. Real-mill test at a campus shop

@@ -80,3 +80,46 @@ def test_tracker_needs_consecutive_frames():
     tr.reset()
     far = d.FrameResult(True, 900.0, 90, 20.0, 1.0, None)
     assert [tr.update(f) for f in [hit, hit, far]] == [False, False, False]
+
+
+def room(dur=2.0, seed=3):
+    """Realistic room: loud-low / quiet-high noise (like the measured Mac mic) + a 261 Hz fan hum."""
+    rng = np.random.default_rng(seed)
+    n = int(dur * FS)
+    spec = np.fft.rfft(rng.standard_normal(n))
+    f = np.fft.rfftfreq(n, 1 / FS)
+    spec *= 1 / np.maximum(f, 50) ** 1.2           # steep slope, ~35 dB over 250 Hz -> 4 kHz
+    x = np.fft.irfft(spec, n)
+    x = 0.02 * x / x.std()
+    return x + tone(261, 0.03, dur)
+
+
+def frames_mags(x):
+    return [d.spectrum(x[i:i + 1024], FS)[1] for i in range(0, len(x) - 1023, 1024)]
+
+
+def test_room_without_baseline_false_alarms():
+    assert run(room())["chatter"]          # the bug seen on the real Mac mic
+
+
+def test_baseline_fixes_room_and_still_catches_chatter():
+    base = d.make_baseline(frames_mags(room(seed=1)))
+    freqs = np.fft.rfftfreq(1024, 1 / FS)
+
+    def verdict(x):
+        tr = d.ChatterTracker()
+        hits = [tr.update(d.analyze_spectrum(freqs, m, 3000, 4, baseline=base)) for m in frames_mags(x)]
+        return any(hits), tr
+
+    assert not verdict(room(seed=2))[0]
+    hit, tr = verdict(room(seed=2) + tone(1850, 0.01))
+    assert hit and abs(tr.best.cand_hz - 1850) < 5
+
+
+def test_baseline_is_gain_proof():
+    base = d.make_baseline(frames_mags(room(seed=1)))
+    freqs = np.fft.rfftfreq(1024, 1 / FS)
+    m = frames_mags(room(seed=2) + tone(1850, 0.01))[5]
+    a = d.analyze_spectrum(freqs, m, 3000, 4, baseline=base)
+    b = d.analyze_spectrum(freqs, 7.0 * m, 3000, 4, baseline=base)   # AGC turned everything up
+    assert a.flagged and b.flagged and abs(a.peak_ratio - b.peak_ratio) < 1e-6

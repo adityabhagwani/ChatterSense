@@ -48,6 +48,7 @@ class FrameResult:
     peak_ratio: float          # candidate magnitude / noise floor
     floor: float
     mask: np.ndarray = field(repr=False)  # True = expected (masked) bin
+    ref: np.ndarray | None = field(default=None, repr=False)  # per-bin "1x floor" level, raw units
 
 
 def spectrum(samples: np.ndarray, fs: float, n: int = N_FFT):
@@ -105,27 +106,45 @@ def _interp_peak(mags: np.ndarray, i: int) -> float:
     return 0.0 if den == 0 else float(np.clip(0.5 * (a - c) / den, -0.5, 0.5))
 
 
+def make_baseline(mag_frames) -> np.ndarray:
+    """Quiet-room fingerprint: per-bin median over many frames (one frame is too noisy)."""
+    return np.median(np.asarray(mag_frames, dtype=float), axis=0)
+
+
 def analyze_spectrum(freqs: np.ndarray, mags: np.ndarray, rpm: float, flutes: int,
-                     cfg: DetectorConfig | None = None) -> FrameResult:
-    """One frame's verdict from a magnitude spectrum."""
+                     cfg: DetectorConfig | None = None, baseline: np.ndarray | None = None) -> FrameResult:
+    """One frame's verdict from a magnitude spectrum.
+
+    baseline (optional): quiet-room spectrum, same bins. Each bin is first divided by
+    it ("how much louder than the quiet room at this pitch"), which cancels the room's
+    slope and steady hums. The usual rule then runs on that ratio spectrum: biggest
+    unmasked peak vs the median unmasked level. Using a median (not the raw ratio)
+    keeps it gain-proof: if the mic's AGC turns everything up or down, it cancels."""
     cfg = cfg or DetectorConfig()
     mags = np.asarray(mags, dtype=float)
+    if baseline is not None and len(baseline) == len(mags):
+        base = np.asarray(baseline, dtype=float)
+        base = np.maximum(base, 0.05 * np.median(base) + 1e-12)   # no divide-by-~0
+    else:
+        base = np.ones_like(mags)
+    work = mags / base
     mask = build_mask(freqs, rpm, flutes, cfg)
     free = ~mask
-    floor = float(np.median(mags[free])) if free.any() else 0.0
-    # candidate must be unmasked AND a local max of the full spectrum: this
-    # rejects the leakage skirt of a masked tone poking out of its mask band.
+    floor = float(np.median(work[free])) if free.any() else 0.0
+    ref = floor * base
+    # candidate must be unmasked AND a local max: this rejects the leakage skirt
+    # of a masked tone poking out of its mask band.
     locmax = np.zeros_like(free)
-    locmax[1:-1] = (mags[1:-1] >= mags[:-2]) & (mags[1:-1] >= mags[2:])
+    locmax[1:-1] = (work[1:-1] >= work[:-2]) & (work[1:-1] >= work[2:])
     ok = free & locmax
     if not ok.any() or floor <= 0:
-        return FrameResult(False, None, None, 0.0, floor, mask)
-    i = int(np.argmax(np.where(ok, mags, -np.inf)))
-    ratio = float(mags[i] / floor)
+        return FrameResult(False, None, None, 0.0, floor, mask, ref)
+    i = int(np.argmax(np.where(ok, work, -np.inf)))
+    ratio = float(work[i] / floor)
     df = freqs[1] - freqs[0]
     # report to whole Hz: bins are ~10 Hz wide, sub-Hz digits would be false precision
     hz = float(round(freqs[i] + _interp_peak(mags, i) * df))
-    return FrameResult(ratio > cfg.thresh, hz, i, ratio, floor, mask)
+    return FrameResult(ratio > cfg.thresh, hz, i, ratio, floor, mask, ref)
 
 
 def analyze_frame(samples: np.ndarray, fs: float, rpm: float, flutes: int,

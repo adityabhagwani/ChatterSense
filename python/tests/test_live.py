@@ -45,6 +45,7 @@ def test_live_loop_accept(tmp_path):
     [r] = recs
     assert r["operator_action"] == "accepted" and r["applied_rpm"] == 3083 and r["result"] == "clean"
     assert r["suggested_feed_ipm"] == 37.0 and r["chatter_hz"] == 1850
+    assert r["feed_ipm"] == 36 and s.ctx["feed_ipm"] == 37.0   # record keeps the event-time feed
 
 
 def test_live_loop_modify_with_reason(tmp_path):
@@ -52,3 +53,61 @@ def test_live_loop_modify_with_reason(tmp_path):
     s, seen, [r] = drive(tmp_path, keys)
     assert r["operator_action"] == "modified" and r["applied_rpm"] == 3100
     assert r["notes"] == "chip load" and r["result"] == "clean"
+
+
+def test_mic_path_48k(tmp_path):
+    """Simulated 48 kHz mic audio through decimation + firmware twin -> same loop."""
+    import numpy as np
+    from scipy.signal import resample_poly
+    from scipy.io import wavfile
+
+    def mic48(name):
+        fs, x = wavfile.read(WAV / name)
+        return resample_poly(x.astype(float) / 32768 * 0.3, 75, 16)  # 10240 -> 48000, quiet-ish
+
+    m = live.MicSource(rate=48000, start=False)
+    assert m.dec == 5 and m.fs == 9600
+    out = tmp_path / "r.jsonl"
+    s = live.LiveSession(3000, 4, CTX, out)
+    statuses = []
+
+    def run(audio):
+        for i in range(0, len(audio), 2400):           # 50 ms blocks like the real stream
+            m.feed(audio[i:i + 2400])
+            while not m.q.empty():
+                s.on_frame(*live.decode_frame(m.q.get()))
+                statuses.append(s.status)
+                if s.state == "ASK":
+                    s.on_key("a")        # operator accepts, then changes the spindle
+
+    run(mic48("clean.wav"))
+    assert set(statuses) == {"CLEAN"}
+    run(mic48("chatter.wav"))
+    assert "CHATTER" in statuses
+    s.on_key("enter")                                   # "speed changed" -> listen
+    run(mic48("chatter_fixed.wav"))
+    [r] = rec.load(out)
+    assert abs(r["chatter_hz"] - 1850) <= 5 and r["result"] == "clean"
+    assert abs(r["suggested_rpm"] - 3083) <= 10
+
+
+def test_calibrate_then_watch(tmp_path):
+    src = live.ReplaySource([str(WAV / "clean.wav")], realtime=False)
+    bp = tmp_path / "b.npz"
+    s = live.LiveSession(3000, 4, CTX, tmp_path / "r.jsonl", baseline_path=str(bp))
+    s.start_calibration()
+    for _ in range(40):
+        s.on_frame(*live.decode_frame(src.step()))
+    assert s.state == "WATCH" and s.baseline is not None and bp.exists()
+    assert live.load_baseline(str(bp), 10240) is not None
+    assert live.load_baseline(str(bp), 9600) is None         # different input -> re-learn
+
+
+def test_no_speed_in_range_message(tmp_path):
+    import detector as d
+    s = live.LiveSession(3000, 4, CTX, tmp_path / "r.jsonl")
+    best = d.FrameResult(True, 261.0, 26, 60.0, 1.0, None)
+    s._start_event(best)
+    assert "No stable speed" in s.message and "None" not in s.message
+    s.on_key("a")
+    assert s.state == "ASK"                                 # nothing to accept
