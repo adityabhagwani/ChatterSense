@@ -168,16 +168,23 @@ class ChatterTracker:
         self.run = 0
         self.run_bin = None
         self.best = None  # strongest frame of the current run
+        self.hzs = []     # candidate frequency of every frame in the current run
+
+    @property
+    def event_hz(self):
+        """Chatter frequency of the current run: median over its frames (less jitter than one frame)."""
+        return float(round(np.median(self.hzs))) if self.hzs else None
 
     def update(self, fr: FrameResult) -> bool:
         if fr.flagged and self.run_bin is not None and abs(fr.cand_bin - self.run_bin) <= 1:
             self.run += 1
         elif fr.flagged:
-            self.run, self.best = 1, None
+            self.run, self.best, self.hzs = 1, None, []
         else:
-            self.run, self.run_bin, self.best = 0, None, None
+            self.run, self.run_bin, self.best, self.hzs = 0, None, None, []
             return False
         self.run_bin = fr.cand_bin
+        self.hzs.append(fr.cand_hz)
         if self.best is None or fr.peak_ratio > self.best.peak_ratio:
             self.best = fr
         return self.run >= self.cfg.n_consec
@@ -220,16 +227,16 @@ def analyze_signal(samples: np.ndarray, fs: float, rpm: float, flutes: int,
     """Run frames over a whole recording. Verdict = chatter if any debounced run fired."""
     cfg = cfg or DetectorConfig()
     tr = ChatterTracker(cfg)
-    frames, event = [], None
+    frames, event, event_hz = [], None, None
     for start in range(0, len(samples) - N_FFT + 1, hop):
         fr = analyze_frame(samples[start:start + N_FFT], fs, rpm, flutes, cfg)
         frames.append(fr)
         if tr.update(fr) and (event is None or tr.best.peak_ratio > event.peak_ratio):
-            event = tr.best
+            event, event_hz = tr.best, tr.event_hz
     peak_frame = max(frames, key=lambda f: f.peak_ratio) if frames else None
     return {
         "chatter": event is not None,
-        "chatter_hz": event.cand_hz if event else None,
+        "chatter_hz": event_hz,
         "peak_ratio": (event or peak_frame).peak_ratio if frames else 0.0,
         "n_frames": len(frames),
         "n_flagged": sum(f.flagged for f in frames),

@@ -220,6 +220,20 @@ class LiveSession:
         self.baseline = baseline           # quiet-room spectrum (None = flat)
         self.baseline_path = baseline_path
         self.calib = []
+        self.hold = 0                      # frames to ignore after the sound source switches
+
+    # --- demo sounds: the dashboard knows each sound's true spindle speed
+    def on_sound(self, rpm=None, feed=None):
+        if rpm is None:
+            return
+        if self.state == "APPLY":
+            self.on_key("enter")           # playing the "after" sound = speed has been changed
+        self.rpm = float(rpm)
+        if feed is not None:
+            self.ctx["feed_ipm"] = feed
+        if self.state == "WATCH":
+            self.tracker.reset()
+        self.hold = round(0.5 * getattr(self, "fps", 10.0))   # skip the previous sound's tail
 
     # --- quiet-room baseline
     def start_calibration(self):
@@ -246,6 +260,9 @@ class LiveSession:
             self.baseline = None
         fr = d.analyze_spectrum(freqs, mags, self.rpm, self.flutes, self.cfg, self.baseline)
         self.last = fr
+        if self.hold > 0 and self.state != "CALIBRATE":
+            self.hold -= 1
+            return fr
         if self.state == "CALIBRATE":
             self._calibrate(fs, mags)
         elif self.state == "WATCH":
@@ -255,7 +272,8 @@ class LiveSession:
                 self.status = "FLAGGED" if fr.flagged else "CLEAN"
         elif self.state == "ASK":
             # cool-off: chatter gone for COOLOFF_S with no answer -> back to watching
-            if self.tracker.update(fr):
+            # only chatter near the event's own pitch restarts the cool-off timer
+            if self.tracker.update(fr) and abs(self.tracker.run_bin - self.event_bin) <= 2:
                 self.quiet = 0
             else:
                 self.quiet += 1
@@ -276,7 +294,8 @@ class LiveSession:
         return fr
 
     def _start_event(self, best):
-        hz = best.cand_hz
+        hz = self.tracker.event_hz or best.cand_hz
+        self.event_bin = best.cand_bin
         sugg, cands = d.suggest_rpm(hz, self.flutes, self.rpm)
         feed = self.ctx.get("feed_ipm")
         self.event = dict(rpm=self.rpm, feed_ipm=feed, chatter_hz=hz, peak_ratio=best.peak_ratio, suggested_rpm=sugg,
@@ -394,15 +413,23 @@ class LiveSession:
 class Player:
     """Play demo WAVs from the dashboard (keys 1-9, 0 = stop) through the Mac speaker."""
 
-    def __init__(self, paths):
-        self.paths, self.proc, self.now = list(paths), None, None
+    def __init__(self, sounds, audio=True):
+        """sounds: list of (path, true_rpm or None, feed_ipm or None)."""
+        self.sounds = [s if isinstance(s, tuple) else (s, None, None) for s in sounds]
+        self.paths = [s[0] for s in self.sounds]
+        self.proc, self.now, self.audio = None, None, audio
 
     def play(self, i):
+        """Returns (true_rpm, feed) of the sound started, or (None, None)."""
         import subprocess
         self.stop()
-        if 0 <= i < len(self.paths):
-            self.proc = subprocess.Popen(["afplay", self.paths[i]])
-            self.now = self.paths[i].split("/")[-1]
+        if not 0 <= i < len(self.sounds):
+            return None, None
+        path, rpm, feed = self.sounds[i]
+        if self.audio:
+            self.proc = subprocess.Popen(["afplay", path])
+        self.now = path.split("/")[-1] + (f" @ {rpm} RPM" if rpm else "")
+        return rpm, feed
 
     def stop(self):
         if self.proc and self.proc.poll() is None:
@@ -411,12 +438,32 @@ class Player:
 
     @property
     def playing(self):
-        if self.proc and self.proc.poll() is not None:
+        if self.audio and self.proc and self.proc.poll() is not None:
             self.proc, self.now = None, None
         return self.now
 
     def legend(self):
-        return "  ".join(f"{i + 1} {p.split('/')[-1].removesuffix('.wav')}" for i, p in enumerate(self.paths)) + "  0 stop"
+        return "  ".join(f"{i + 1} {p.split('/')[-1].removesuffix('.wav')}" + (f"({r})" if r else "")
+                         for i, (p, r, _) in enumerate(self.sounds)) + "  0 stop"
+
+
+DEMO_SOUNDS = [  # (file, true spindle rpm, feed IPM) -- the speed each recording was "cut" at
+    ("clean.wav", 3000, 36.0),
+    ("clean_heavy.wav", 3000, 36.0),
+    ("chatter.wav", 3000, 36.0),
+    ("chatter_fixed.wav", 3083, 37.0),
+]
+
+
+def handle_key(sess, player, k):
+    """Dashboard key routing (shared by the UI and the tests)."""
+    if player and not sess.typing and k is not None and k.isdigit():
+        if k == "0":
+            player.stop()
+        else:
+            sess.on_sound(*player.play(int(k) - 1))
+        return
+    sess.on_key(k)
 
 
 def save_baseline(path, mags, fs):
@@ -469,10 +516,7 @@ def run_ui(sess: LiveSession, src, player: Player | None = None):
                 player.stop()
             plt.close(fig)
             return
-        if player and not sess.typing and k is not None and k.isdigit():
-            player.stop() if k == "0" else player.play(int(k) - 1)
-            return
-        sess.on_key(k)
+        handle_key(sess, player, k)
 
     fig.canvas.mpl_connect("key_press_event", on_key)
 
@@ -582,10 +626,9 @@ def main(argv=None):
         cfg.f_min_hz = a.probe_min
     if a.probe_max is not None:
         cfg.f_max_hz = a.probe_max
-    sounds = a.sounds if a.sounds is not None else (
-        [str(data / "wav" / f) for f in ("clean.wav", "clean_heavy.wav", "chatter.wav", "chatter_fixed.wav")]
-        if a.mic else [])
-    player = Player([p for p in sounds if Path(p).exists()]) if sounds else None
+    sounds = [(p, None, None) for p in a.sounds] if a.sounds is not None else (
+        [(str(data / "wav" / f), rpm, feed) for f, rpm, feed in DEMO_SOUNDS] if a.mic else [])
+    player = Player([s for s in sounds if Path(s[0]).exists()]) if sounds else None
     sess = LiveSession(a.rpm, int(ctx.get("flutes") or 4), ctx, a.records,
                        cfg, on_change_speed=src.next_file,
                        baseline=base, baseline_path=bpath)

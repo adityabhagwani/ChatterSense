@@ -72,10 +72,10 @@ cd python && python gen_signals.py
 python live.py --mic --session ../session.example.json --rpm 3000
 ```
 1. **Stay quiet for 3 s** while it learns the room (saved to `data/baseline_mic.npz`; `B` re-learns, `--calibrate` forces it).
-2. Play the demo sounds from the dashboard itself, through the laptop speaker: `1` clean, `2` clean_heavy, `3` chatter, `4` chatter_fixed, `0` stop.
+2. Play the demo sounds from the dashboard itself, through the laptop speaker: `1` clean, `2` clean_heavy, `3` chatter, `4` chatter_fixed, `0` stop. Each key also tells the detector the true spindle speed that sound was made at (1–3: 3000 RPM / 36 IPM, 4: 3083 RPM / 37 IPM), so the expected tones always match.
 3. `1` or `2` → stays **CLEAN** (loud tooth-pass tones, but they're expected).
 4. `3` → **CHATTER at 1850 Hz → Try 3083 RPM, feed 37.0 IPM**. If nobody answers and the chatter stops, it cools off back to **CLEAN** after 5 s.
-5. On chatter press `a`, then `Enter` ("speed changed"), then `4` → 5 s listen → **CLEAN**, record logged and summary shown.
+5. On chatter press `a`, then `4` (playing the after-sound counts as "speed changed"; `Enter` also works) → 5 s listen → **CLEAN**, record logged and summary shown.
 
 With `--mic`, chatter is only probed between **400 and 3000 Hz**, the band a laptop speaker and mic reproduce well. Measured on a MacBook: the fan hums at 262–271 Hz (drifting, so a baseline can't cancel it) and the speaker has a broad bump at 3.9–4.2 kHz. Both caused false alarms on clean sounds. Override with `--probe-min/--probe-max`.
 
@@ -87,7 +87,7 @@ You can also use an online tone generator: 200 Hz stays CLEAN (expected tooth-pa
 pip install -r requirements.txt
 cd python
 python gen_signals.py                      # data/wav/{clean,chatter,chatter_fixed}.wav
-python -m pytest -q tests                  # 23 tests
+python -m pytest -q tests                  # 36 tests
 ```
 
 **Phase 1, offline data loop:**
