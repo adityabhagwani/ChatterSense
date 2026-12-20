@@ -7,6 +7,7 @@
                                                                          # no board: fake firmware
 
 Keys (in the plot window):
+  any time   1-9 play demo WAV through the speaker (--mic), 0 stop
   watching   R<digits>Enter set rpm   F<digits>Enter set flutes   D<digits>Enter set feed IPM
              N next replay file       Q quit
   on chatter a accept / r reject / m modify (type rpm, Enter) -> reason (type, Enter)
@@ -199,7 +200,7 @@ class ReplaySource:
 class LiveSession:
     """State machine: (CALIBRATE) -> WATCH -> ASK -> (MODIFY) -> (REASON) -> APPLY -> VERIFY -> WATCH."""
 
-    SETTLE_S, VERIFY_S, CALIB_S = 1.0, 5.0, 3.0
+    SETTLE_S, VERIFY_S, CALIB_S, COOLOFF_S = 1.0, 5.0, 3.0, 5.0
 
     def __init__(self, rpm, flutes, ctx, records_path=rec.DEFAULT_PATH, cfg=None, on_change_speed=None,
                  baseline=None, baseline_path=None):
@@ -252,6 +253,15 @@ class LiveSession:
                 self._start_event(self.tracker.best)
             else:
                 self.status = "FLAGGED" if fr.flagged else "CLEAN"
+        elif self.state == "ASK":
+            # cool-off: chatter gone for COOLOFF_S with no answer -> back to watching
+            if self.tracker.update(fr):
+                self.quiet = 0
+            else:
+                self.quiet += 1
+                if not self.typing and self.quiet >= round(self.COOLOFF_S * self.fps):
+                    self.state, self.status, self.event, self.message = "WATCH", "CLEAN", None, ""
+                    self.tracker.reset()
         elif self.state == "VERIFY":
             self.vframes += 1
             if self.vframes <= self.settle_n:
@@ -271,7 +281,7 @@ class LiveSession:
         feed = self.ctx.get("feed_ipm")
         self.event = dict(rpm=self.rpm, feed_ipm=feed, chatter_hz=hz, peak_ratio=best.peak_ratio, suggested_rpm=sugg,
                           rpm_candidates=cands, suggested_feed_ipm=d.matching_feed(feed, self.rpm, sugg))
-        self.state, self.status = "ASK", "CHATTER"
+        self.state, self.status, self.quiet = "ASK", "CHATTER", 0
         head = f"CHATTER at {hz:.0f} Hz ({best.peak_ratio:.0f}x floor)\n"
         if sugg is None:
             lo, hi = d.rpm_limits(self.rpm)
@@ -381,6 +391,34 @@ class LiveSession:
         return {"CLEAN": "L0", "FLAGGED": "L1", "CHECKING": "L1", "LEARNING": "L1"}.get(self.status, "L2")
 
 
+class Player:
+    """Play demo WAVs from the dashboard (keys 1-9, 0 = stop) through the Mac speaker."""
+
+    def __init__(self, paths):
+        self.paths, self.proc, self.now = list(paths), None, None
+
+    def play(self, i):
+        import subprocess
+        self.stop()
+        if 0 <= i < len(self.paths):
+            self.proc = subprocess.Popen(["afplay", self.paths[i]])
+            self.now = self.paths[i].split("/")[-1]
+
+    def stop(self):
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+        self.proc, self.now = None, None
+
+    @property
+    def playing(self):
+        if self.proc and self.proc.poll() is not None:
+            self.proc, self.now = None, None
+        return self.now
+
+    def legend(self):
+        return "  ".join(f"{i + 1} {p.split('/')[-1].removesuffix('.wav')}" for i, p in enumerate(self.paths)) + "  0 stop"
+
+
 def save_baseline(path, mags, fs):
     from pathlib import Path
     Path(path).parent.mkdir(parents=True, exist_ok=True)
@@ -398,7 +436,7 @@ def load_baseline(path, fs=None):
 
 
 # ---------------------------------------------------------------- UI
-def run_ui(sess: LiveSession, src):
+def run_ui(sess: LiveSession, src, player: Player | None = None):
     import matplotlib
     import matplotlib.pyplot as plt
     from matplotlib.animation import FuncAnimation
@@ -413,7 +451,7 @@ def run_ui(sess: LiveSession, src):
     (dot,) = ax.plot([], [], "o", ms=10, color="#ec4647")
     (thr,) = ax.plot([], [], color="#999999", ls="--", lw=1)
     ax.set_ylim(0, 130)
-    ax.set_xlabel("Hz   (gray = expected tones: masked;  dashed = chatter line, 8x the quiet-room level)", color="#666666")
+    ax.set_xlabel("Hz   (gray = not probed: expected tones / outside probe band;  dashed = chatter line, 8x quiet-room level)", color="#666666")
     ax.set_ylabel("dB", color="#666666")
     for s in ("top", "right"):
         ax.spines[s].set_visible(False)
@@ -427,7 +465,12 @@ def run_ui(sess: LiveSession, src):
     def on_key(ev):
         k = ev.key
         if k in ("Q",):
+            if player:
+                player.stop()
             plt.close(fig)
+            return
+        if player and not sess.typing and k is not None and k.isdigit():
+            player.stop() if k == "0" else player.play(int(k) - 1)
             return
         sess.on_key(k)
 
@@ -467,9 +510,11 @@ def run_ui(sess: LiveSession, src):
                       f"{c.get('material', '')}  {c.get('tool', '')}  stickout {c.get('stickout_in', '-')} in\n"
                       f"source {c.get('source', '')}"
                       + (f"   replay: {src.name}" if isinstance(src, ReplaySource) else "")
-                      + ("   input: Mac mic" if isinstance(src, MicSource) else ""))
+                      + ("   input: Mac mic" if isinstance(src, MicSource) else "")
+                      + (f"\nplaying: {player.playing}" if player and player.playing else ""))
         typed = f"\n> {sess.buf}_" if sess.typing else ""
-        hint = "keys: R rpm  F flutes  D feed  B re-learn room  N next file  Q quit" if sess.state == "WATCH" and not sess.message else ""
+        hint = ("keys: R rpm  F flutes  D feed  B re-learn room  N next file  Q quit"
+                + (f"\nplay:  {player.legend()}" if player else "")) if sess.state == "WATCH" and not sess.message else ""
         msg.set_text((sess.message or hint) + typed)
         now = time.time()
         if sess.led != last_led["cmd"] or now - last_led["t"] > 1.0:
@@ -502,6 +547,9 @@ def main(argv=None):
     p.add_argument("--records", default=str(rec.DEFAULT_PATH))
     p.add_argument("--baseline", help="quiet-room baseline file (default: data/baseline_<input>.npz)")
     p.add_argument("--calibrate", action="store_true", help="re-learn the quiet room at start")
+    p.add_argument("--probe-min", type=float, help="lowest Hz probed for chatter (--mic default 400)")
+    p.add_argument("--probe-max", type=float, help="highest Hz probed for chatter (--mic default 3000)")
+    p.add_argument("--sounds", nargs="*", help="WAVs playable with keys 1-9 (--mic default: data/wav demo set)")
     a = p.parse_args(argv)
 
     ctx = rec.load_context(a.session)
@@ -527,14 +575,31 @@ def main(argv=None):
     kind = "replay" if a.replay else "mic" if a.mic else "esp32"
     bpath = a.baseline or (None if a.replay else str(data / f"baseline_{kind}.npz"))
     base = None if a.calibrate else load_baseline(bpath, getattr(src, "fs", None))
+    cfg = d.DetectorConfig(thresh=a.thresh)
+    if a.mic:   # laptop speaker + mic reproduce ~400-3000 Hz well; skips fan hum + speaker resonance
+        cfg.f_min_hz, cfg.f_max_hz = 400.0, 3000.0
+    if a.probe_min is not None:
+        cfg.f_min_hz = a.probe_min
+    if a.probe_max is not None:
+        cfg.f_max_hz = a.probe_max
+    sounds = a.sounds if a.sounds is not None else (
+        [str(data / "wav" / f) for f in ("clean.wav", "clean_heavy.wav", "chatter.wav", "chatter_fixed.wav")]
+        if a.mic else [])
+    player = Player([p for p in sounds if Path(p).exists()]) if sounds else None
     sess = LiveSession(a.rpm, int(ctx.get("flutes") or 4), ctx, a.records,
-                       d.DetectorConfig(thresh=a.thresh), on_change_speed=src.next_file,
+                       cfg, on_change_speed=src.next_file,
                        baseline=base, baseline_path=bpath)
     if base is None and not a.replay:
         sess.start_calibration()             # real mic: learn the quiet room first
     elif base is not None:
         print(f"using quiet-room baseline {bpath} (press B to re-learn)")
-    run_ui(sess, src)
+    if cfg.f_max_hz or cfg.f_min_hz > d.F_MIN_HZ:
+        print(f"probing {cfg.f_min_hz:.0f}-{cfg.f_max_hz or src_fs_nyq(src):.0f} Hz for chatter")
+    run_ui(sess, src, player)
+
+
+def src_fs_nyq(src):
+    return getattr(src, "fs", 10240) / 2
 
 
 if __name__ == "__main__":

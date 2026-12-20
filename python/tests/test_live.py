@@ -111,3 +111,40 @@ def test_no_speed_in_range_message(tmp_path):
     assert "No stable speed" in s.message and "None" not in s.message
     s.on_key("a")
     assert s.state == "ASK"                                 # nothing to accept
+
+
+def test_cooloff_returns_to_clean(tmp_path):
+    """Chatter detected, nobody answers, tone stops -> 5 s later back to CLEAN, message cleared."""
+    src = live.ReplaySource([str(WAV / f) for f in ("chatter.wav", "clean.wav")], realtime=False)
+    s = live.LiveSession(3000, 4, CTX, tmp_path / "r.jsonl")
+    seen = []
+    for _ in range(240):
+        s.on_frame(*live.decode_frame(src.step()))
+        seen.append((s.state, s.status))
+        if s.state == "ASK" and src.idx == 0 and src.pos > 40 * 1024:
+            src.next_file()                       # tone ends (switch to clean)
+    i_ask = seen.index(("ASK", "CHATTER"))
+    back = [k for k, v in enumerate(seen) if k > i_ask and v == ("WATCH", "CLEAN")]
+    assert back, "never cooled off"
+    assert s.message == "" and s.event is None and rec.load(tmp_path / "r.jsonl") == []
+
+
+def test_cooloff_waits_while_typing(tmp_path):
+    src = live.ReplaySource([str(WAV / f) for f in ("chatter.wav", "clean.wav")], realtime=False)
+    s = live.LiveSession(3000, 4, CTX, tmp_path / "r.jsonl")
+    while s.state != "ASK":
+        s.on_frame(*live.decode_frame(src.step()))
+    s.on_key("m")                                 # operator is typing an rpm
+    src.next_file()
+    for _ in range(100):
+        s.on_frame(*live.decode_frame(src.step()))
+    assert s.state == "ASK" and s.typing == "modify"
+
+
+def test_probe_band_masks_outside():
+    import numpy as np
+    import detector as d
+    cfg = d.DetectorConfig(f_min_hz=400, f_max_hz=3000)
+    f = np.arange(512) * 10.0
+    m = d.build_mask(f, 3000, 4, cfg)
+    assert m[f < 400].all() and m[f > 3000].all() and not m[185]   # 1850 Hz probed

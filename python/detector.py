@@ -25,7 +25,8 @@ RUNOUT_R = 0.6        # runout echo model: each spindle harmonic has 0.6x the am
 RUNOUT_CUTOFF = 0.10  # mask spindle harmonics while their energy >= 10% of the 1x (-> orders 1..3)
 MAINS_HZ = 60.0
 MAINS_ORDERS = 5      # 60,120,...,300 Hz
-F_MIN_HZ = 30.0       # ignore DC / sub-audio bins
+F_MIN_HZ = 30.0       # probe band: ignore DC / sub-audio bins ...
+F_MAX_HZ = None       # ... and optionally above this (laptop demo: 400-3000 Hz, see live.py --mic)
 
 
 @dataclass
@@ -38,6 +39,7 @@ class DetectorConfig:
     mains_hz: float = MAINS_HZ
     mains_orders: int = MAINS_ORDERS
     f_min_hz: float = F_MIN_HZ
+    f_max_hz: float | None = F_MAX_HZ
 
 
 @dataclass
@@ -92,6 +94,8 @@ def expected_freqs(rpm: float, flutes: int, nyquist: float, cfg: DetectorConfig)
 def build_mask(freqs: np.ndarray, rpm: float, flutes: int, cfg: DetectorConfig) -> np.ndarray:
     df = freqs[1] - freqs[0]
     mask = freqs < cfg.f_min_hz
+    if cfg.f_max_hz is not None:
+        mask |= freqs > cfg.f_max_hz
     for f in expected_freqs(rpm, flutes, freqs[-1], cfg):
         mask |= np.abs(freqs - f) <= cfg.mask_bins * df + 1e-9
     return mask

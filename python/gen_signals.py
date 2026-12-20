@@ -4,6 +4,7 @@ clean.wav          3000 RPM, 4FL: runout (50/100/150 Hz) + tooth-pass harmonics
                    (200, 400, ...) + 60 Hz hum + broadband noise
 chatter.wav        same + an 1850 Hz tone that grows from nothing (self-excited)
 chatter_fixed.wav  the cut re-run at 3083 RPM, no chatter tone
+clean_heavy.wav    a heavier healthy cut at 3000 RPM (louder, still no chatter)
 
 Usage: python gen_signals.py [outdir]   (default: ../data/wav)
 """
@@ -20,7 +21,7 @@ DUR = 12.0
 SEED = 7
 
 
-def machining(rpm, flutes=4, dur=DUR, fs=FS, seed=SEED):
+def machining(rpm, flutes=4, dur=DUR, fs=FS, seed=SEED, tooth_gain=1.0, noise=0.02):
     rng = np.random.default_rng(seed)
     t = np.arange(int(dur * fs)) / fs
     f_s = rpm / 60
@@ -32,12 +33,12 @@ def machining(rpm, flutes=4, dur=DUR, fs=FS, seed=SEED):
     # tooth passing: strong fundamental, decaying harmonics up to ~3 kHz
     k = 1
     while k * f_tp < 3000:
-        x += 0.10 / k ** 0.8 * np.sin(2 * np.pi * k * f_tp * t + rng.uniform(0, 6.28))
+        x += tooth_gain * 0.10 / k ** 0.8 * np.sin(2 * np.pi * k * f_tp * t + rng.uniform(0, 6.28))
         k += 1
     # mains hum leaking into the mic chain
     for k, a in [(1, 0.04), (2, 0.02), (3, 0.015)]:
         x += a * np.sin(2 * np.pi * k * 60 * t + rng.uniform(0, 6.28))
-    x += 0.02 * rng.standard_normal(len(t))   # broadband cutting noise
+    x += noise * rng.standard_normal(len(t))   # broadband cutting noise
     return t, x
 
 
@@ -63,6 +64,9 @@ def main(outdir):
     write(out / "chatter.wav", clean + chatter_tone(t))
     _, fixed = machining(3083, seed=SEED + 1)
     write(out / "chatter_fixed.wav", fixed)
+    # a heavier but healthy cut at 3000 RPM: louder tooth hits + more cutting noise, no chatter
+    _, heavy = machining(3000, seed=SEED + 2, tooth_gain=2.0, noise=0.04)
+    write(out / "clean_heavy.wav", heavy)
 
 
 if __name__ == "__main__":

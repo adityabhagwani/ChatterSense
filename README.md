@@ -72,9 +72,12 @@ cd python && python gen_signals.py
 python live.py --mic --session ../session.example.json --rpm 3000
 ```
 1. **Stay quiet for 3 s** while it learns the room (saved to `data/baseline_mic.npz`; `B` re-learns, `--calibrate` forces it).
-2. From a second terminal: `afplay ../data/wav/clean.wav` → **CLEAN** (loud tooth-pass tones, but they're expected).
-3. `afplay ../data/wav/chatter.wav` → **CHATTER at 1850 Hz → Try 3083 RPM, feed 37.0 IPM** → press `a`.
-4. Press `Enter` ("speed changed"), then `afplay ../data/wav/chatter_fixed.wav` → 5 s listen → **CLEAN**, record logged and summary shown.
+2. Play the demo sounds from the dashboard itself, through the laptop speaker: `1` clean, `2` clean_heavy, `3` chatter, `4` chatter_fixed, `0` stop.
+3. `1` or `2` → stays **CLEAN** (loud tooth-pass tones, but they're expected).
+4. `3` → **CHATTER at 1850 Hz → Try 3083 RPM, feed 37.0 IPM**. If nobody answers and the chatter stops, it cools off back to **CLEAN** after 5 s.
+5. On chatter press `a`, then `Enter` ("speed changed"), then `4` → 5 s listen → **CLEAN**, record logged and summary shown.
+
+With `--mic`, chatter is only probed between **400 and 3000 Hz**, the band a laptop speaker and mic reproduce well. Measured on a MacBook: the fan hums at 262–271 Hz (drifting, so a baseline can't cancel it) and the speaker has a broad bump at 3.9–4.2 kHz. Both caused false alarms on clean sounds. Override with `--probe-min/--probe-max`.
 
 You can also use an online tone generator: 200 Hz stays CLEAN (expected tooth-pass tone), 1850 Hz flags CHATTER.
 
@@ -84,7 +87,7 @@ You can also use an online tone generator: 200 Hz stays CLEAN (expected tooth-pa
 pip install -r requirements.txt
 cd python
 python gen_signals.py                      # data/wav/{clean,chatter,chatter_fixed}.wav
-python -m pytest -q tests                  # 20 tests
+python -m pytest -q tests                  # 23 tests
 ```
 
 **Phase 1, offline data loop:**
@@ -115,6 +118,7 @@ Firmware: hardware-clocked continuous ADC with DMA, so the sample rate is exact 
 - **Chatter frequency shifts after a speed change**, so iterate. That's why every suggestion is followed by a 5 s re-listen and an outcome in the record.
 - **MAX9814 AGC:** ratios only, no absolute levels. The baseline comparison is gain-proof: if the gain moves, the whole ratio spectrum moves and cancels against its own median.
 - **Baseline = quiet room only.** A running machine adds its own motor and coolant noise. The shop version should calibrate during an **air cut** (spindle on, not cutting). New steady sounds after calibration (e.g. a heater turning on) look suspicious until you re-learn (`B`).
+- **Laptop demo probe band (400–3000 Hz)** is tuned to one MacBook's speaker/mic; chatter outside it isn't seen in `--mic` mode.
 - **Without a baseline**, real rooms false-alarm: a measured Mac-mic room had ~35 dB more noise at 250 Hz than at 4 kHz plus a fan hum at 261 Hz, which read as "chatter at 65×". Synthetic white noise hides this.
 - **Runout model is assumed** (0.6×/order, 10% energy cutoff). A loud runout tone well above the floor could false-flag its 4th+ harmonic.
 - **Only tested on stand-ins so far:** synthetic WAVs through a laptop speaker into the Mac mic. The ESP32 firmware compiles but hasn't run on hardware yet. No real mill yet.
